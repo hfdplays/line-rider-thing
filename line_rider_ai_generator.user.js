@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Line Rider AI Track Generator
 // @namespace    hfdplays.line-rider-ai
-// @version      0.3.0
+// @version      0.4.0
 // @description  Generate varied Line Rider track coordinates with an AI API, preview them, then add them to the current track.
 // @match        https://www.linerider.com/*
 // @match        https://linerider.com/*
@@ -25,7 +25,7 @@
   panel.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px"><strong style="font-size:15px">AI Track Generator</strong><button id="lrag-close" class="lrag-secondary">✕</button></div>
     <label for="lrag-provider">AI provider</label>
-    <select id="lrag-provider"><option value="openai">OpenAI</option><option value="gemini">Google Gemini</option></select>
+    <select id="lrag-provider"><option value="openai">OpenAI</option><option value="gemini">Google Gemini</option><option value="nvidia">NVIDIA NIM</option></select>
     <label for="lrag-key">API key</label><input id="lrag-key" type="password" autocomplete="off" placeholder="Paste your API key (not saved)">
     <label for="lrag-model">Model</label><input id="lrag-model" value="gpt-4o-mini" autocomplete="off">
     <label for="lrag-prompt">Describe the track</label><textarea id="lrag-prompt" maxlength="700" placeholder="Example: A smooth downhill, a big vertical loop, then a steep jump and landing">A smooth downhill into a big loop, followed by a long jump and a wavy landing</textarea>
@@ -34,7 +34,7 @@
     <svg id="lrag-preview" viewBox="0 0 640 250" role="img" aria-label="AI track preview"><text x="320" y="125" fill="#687080" font-size="17" text-anchor="middle">Your generated track appears here</text></svg>
     <div class="lrag-row" style="margin-top:9px"><button id="lrag-add" class="lrag-primary">Add to current track</button><button id="lrag-redo" class="lrag-secondary">Regenerate</button></div>
     <div id="lrag-status">Enter your own API key and generate a preview. Your existing track is not changed until you tap Add.</div>
-    <div class="lrag-note">Privacy: the key is kept only in this panel's memory and sent directly to the selected AI provider. Don't share it or put it in GitHub. API use may cost money; check with a parent/guardian before using a paid key. This is an unofficial experimental mod.</div>
+    <div class="lrag-note">Privacy: the key is kept only in this panel's memory and sent directly to the selected AI provider. Don't share it or put it in GitHub. NVIDIA model availability and free-tier limits depend on your account. API use may cost money; check with a parent/guardian before using a paid key. This is an unofficial experimental mod.</div>
   `;
   document.body.appendChild(panel);
 
@@ -44,7 +44,8 @@
   const status = msg => { $('status').textContent = msg; };
 
   $('provider').addEventListener('change', () => {
-    $('model').value = $('provider').value === 'openai' ? 'gpt-4o-mini' : 'gemini-2.5-flash';
+    const p = $('provider').value;
+    $('model').value = p === 'openai' ? 'gpt-4o-mini' : p === 'gemini' ? 'gemini-2.5-flash' : 'meta/llama-3.3-70b-instruct';
   });
 
   function safeParse(text) {
@@ -78,6 +79,28 @@
     const data = await response.json();
     if (!response.ok) throw new Error(data.error?.message || `Gemini request failed (${response.status})`);
     return safeParse(data.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '');
+  }
+
+  async function askNvidia(key, model, prompt) {
+    // NVIDIA NIM exposes an OpenAI-compatible chat-completions endpoint.
+    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+      body: JSON.stringify({
+        model,
+        temperature: 0.9,
+        stream: false,
+        messages: [
+          { role: 'system', content: 'You output only valid JSON geometry for Line Rider tracks. Follow the requested schema exactly. Do not use markdown fences.' },
+          { role: 'user', content: instructions(prompt) }
+        ]
+      })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data?.error?.message || data?.detail || `NVIDIA request failed (${response.status})`);
+    const content = data.choices?.[0]?.message?.content;
+    if (typeof content !== 'string' || !content.trim()) throw new Error('NVIDIA returned an empty response. Try another model.');
+    return safeParse(content);
   }
 
   function validateLines(obj) {
@@ -115,9 +138,10 @@
     if (!model) return status('Please enter a model name.');
     const provider = $('provider').value;
     $('generate').disabled = true; $('redo').disabled = true; $('add').disabled = true;
-    status(`Asking ${provider === 'openai' ? 'OpenAI' : 'Gemini'} to design your track...`);
+    const providerName = provider === 'openai' ? 'OpenAI' : provider === 'gemini' ? 'Gemini' : 'NVIDIA';
+    status(`Asking ${providerName} to design your track...`);
     try {
-      const result = provider === 'openai' ? await askOpenAI(key,model,prompt) : await askGemini(key,model,prompt);
+      const result = provider === 'openai' ? await askOpenAI(key,model,prompt) : provider === 'gemini' ? await askGemini(key,model,prompt) : await askNvidia(key,model,prompt);
       generatedLines = validateLines(result); lastPrompt = prompt; drawPreview(generatedLines);
       status(`Preview ready: ${generatedLines.length} segments. Your existing track has NOT been changed. Check the preview, then tap Add to current track.`);
       $('add').disabled = false;
